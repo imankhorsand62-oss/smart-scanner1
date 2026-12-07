@@ -8,11 +8,15 @@ import 'package:excel_plus/excel_plus.dart' as ex;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
+import 'package:google_mlkit_translation/google_mlkit_translation.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:tesseract_ocr/ocr_engine_config.dart';
+import 'package:tesseract_ocr/tesseract_ocr.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 void main() {
@@ -87,18 +91,28 @@ class _HomeScreenState extends State<HomeScreen> {
   int _tabIndex = 0;
   ScanMode _mode = ScanMode.auto;
 
+  bool _useOffline = false;
+  bool _offlinePageIsPersian = false;
+  bool _lastResultWasOffline = false;
+
+  bool _hasEnModel = false;
+  bool _hasFaModel = false;
+  bool _downloadingModels = false;
+
   String _apiKey = '';
   final TextEditingController _apiController = TextEditingController();
   bool _obscureKey = true;
 
   Uint8List? _selectedImageBytes;
   bool _isLoading = false;
+  String _loadingLabel = 'در حال پردازش...';
 
   String? _detectedType;
   String _summaryTitle = '';
   List<ContactItem> _draftContacts = [];
   final TextEditingController _extractedCtrl = TextEditingController();
   final TextEditingController _translatedCtrl = TextEditingController();
+  final TextEditingController _quickTextCtrl = TextEditingController();
 
   List<ContactItem> _contacts = [];
   String _searchQuery = '';
@@ -107,18 +121,50 @@ class _HomeScreenState extends State<HomeScreen> {
   void initState() {
     super.initState();
     _loadData();
+    _checkOfflineModels();
   }
 
   Future<void> _loadData() async {
     final prefs = await SharedPreferences.getInstance();
     final key = prefs.getString('gemini_api_key') ?? '';
+    final offlinePref = prefs.getBool('use_offline_mode') ?? false;
     final rawContacts = prefs.getString('saved_contacts_v1') ?? '[]';
     final List decoded = jsonDecode(rawContacts);
     setState(() {
       _apiKey = key;
       _apiController.text = key;
+      _useOffline = offlinePref;
       _contacts = decoded.map((e) => ContactItem.fromJson(e)).toList();
     });
+  }
+
+  Future<void> _checkOfflineModels() async {
+    try {
+      final manager = OnDeviceTranslatorModelManager();
+      final en = await manager.isModelDownloaded(TranslateLanguage.english.bcpCode);
+      final fa = await manager.isModelDownloaded(TranslateLanguage.persian.bcpCode);
+      if (mounted) {
+        setState(() {
+          _hasEnModel = en;
+          _hasFaModel = fa;
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _downloadOfflineModels() async {
+    setState(() => _downloadingModels = true);
+    try {
+      final manager = OnDeviceTranslatorModelManager();
+      await manager.downloadModel(TranslateLanguage.english.bcpCode);
+      await manager.downloadModel(TranslateLanguage.persian.bcpCode);
+      await _checkOfflineModels();
+      _showSnack('✅ مدل‌های ترجمه آفلاین فارسی و انگلیسی دانلود شدند!');
+    } catch (e) {
+      _showSnack('❌ خطا در دانلود مدل‌ها (اتصال اینترنت را چک کنید): $e');
+    } finally {
+      if (mounted) setState(() => _downloadingModels = false);
+    }
   }
 
   Future<void> _saveContactsStorage() async {
@@ -144,6 +190,27 @@ class _HomeScreenState extends State<HomeScreen> {
   void _showSnack(String msg) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<void> _showOfflineReviewAlert() async {
+    if (!mounted) return;
+    await showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        icon: const Icon(Icons.warning_amber_rounded, color: Colors.orange, size: 44),
+        title: const Text('نیاز به بازبینی (حالت آفلاین)'),
+        content: const Text(
+          'این متن یا شماره‌ها با نسخه آفلاین استخراج شده‌اند و ممکن است (به‌خصوص در دست‌خط) غلط داشته باشند.\n\nلطفاً قبل از تبدیل به اکسل یا Word، اطلاعات را بررسی و ویرایش کنید.',
+          style: TextStyle(height: 1.6),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('متوجه شدم، بررسی می‌کنم'),
+          ),
+        ],
+      ),
+    );
   }
 
   String _normalizeDigits(String input) {
@@ -173,24 +240,204 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() {
         _selectedImageBytes = bytes;
         _detectedType = null;
+        _lastResultWasOffline = false;
       });
     } catch (e) {
       _showSnack('خطا در انتخاب عکس: $e');
     }
   }
 
-  Future<void> _processImage() async {
-    if (_apiKey.isEmpty) {
-      _showSnack('ابتدا در تب تنظیمات، کلید API را وارد کنید.');
-      setState(() => _tabIndex = 2);
-      return;
+  Future<String> _runOfflineOcr(Uint8List imageBytes, {required bool usePersian}) async {
+    final dir = await getTemporaryDirectory();
+    final tempFile = File('${dir.path}/ocr_temp.jpg');
+    await tempFile.writeAsBytes(imageBytes, flush: true);
+
+    if (usePersian) {
+      final config = OCRConfig(
+        language: 'fas',
+        engine: OCREngine.tesseract,
+      );
+      return await TesseractOcr.extractText(tempFile.path, config: config);
+    } else {
+      final inputImage = InputImage.fromFilePath(tempFile.path);
+      final recognizer = TextRecognizer(script: TextRecognitionScript.latin);
+      try {
+        final recognized = await recognizer.processImage(inputImage);
+        return recognized.text;
+      } finally {
+        await recognizer.close();
+      }
     }
+  }
+
+  Future<String> _runOfflineTranslate(String text) async {
+    if (!_hasEnModel || !_hasFaModel) {
+      throw Exception('ابتدا مدل‌های ترجمه آفلاین را در تب تنظیمات دانلود کنید.');
+    }
+    final isPersian = RegExp(r'[\u0600-\u06FF]').hasMatch(text);
+    final translator = OnDeviceTranslator(
+      sourceLanguage: isPersian ? TranslateLanguage.persian : TranslateLanguage.english,
+      targetLanguage: isPersian ? TranslateLanguage.english : TranslateLanguage.persian,
+    );
+    try {
+      return await translator.translateText(text);
+    } finally {
+      await translator.close();
+    }
+  }
+
+  List<ContactItem> _extractOfflineContacts(String text) {
+    final lines = text.split('\n').map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+    final results = <ContactItem>[];
+    final phoneRegex = RegExp(r'(\+?\d[\d\s\-]{6,15}\d)');
+
+    for (int i = 0; i < lines.length; i++) {
+      final lineNorm = _normalizeDigits(lines[i]);
+      final matches = phoneRegex.allMatches(lineNorm);
+      for (final m in matches) {
+        final rawPhone = m.group(0) ?? '';
+        final digitsOnly = rawPhone.replaceAll(RegExp(r'[\s\-]'), '');
+        if (digitsOnly.replaceAll('+', '').length < 7) continue;
+
+        String nameCandidate = lineNorm.replaceAll(rawPhone, '').replaceAll(RegExp(r'[:\-–]'), ' ').trim();
+        if (nameCandidate.isEmpty && i > 0) {
+          final prev = _normalizeDigits(lines[i - 1]);
+          if (!phoneRegex.hasMatch(prev)) {
+            nameCandidate = lines[i - 1];
+          }
+        }
+        results.add(ContactItem(
+          id: '${DateTime.now().microsecondsSinceEpoch}_${results.length}',
+          name: nameCandidate.isEmpty ? 'مخاطب جدید' : nameCandidate,
+          phone: digitsOnly,
+          note: '',
+          date: _todayString(),
+        ));
+      }
+    }
+    return results;
+  }
+
+  Future<void> _processImage() async {
     if (_selectedImageBytes == null) {
       _showSnack('ابتدا یک عکس بگیرید یا انتخاب کنید.');
       return;
     }
 
-    setState(() => _isLoading = true);
+    if (_useOffline) {
+      await _processImageOffline();
+    } else {
+      await _processImageOnline();
+    }
+  }
+
+  Future<void> _processImageOffline() async {
+    setState(() {
+      _isLoading = true;
+      _loadingLabel = 'در حال پردازش آفلاین روی گوشی...';
+    });
+
+    try {
+      String text = await _runOfflineOcr(
+        _selectedImageBytes!,
+        usePersian: _offlinePageIsPersian && _mode != ScanMode.contacts,
+      );
+
+      if (text.trim().isEmpty && !_offlinePageIsPersian && _mode != ScanMode.contacts) {
+        text = await _runOfflineOcr(_selectedImageBytes!, usePersian: true);
+      }
+
+      if (text.trim().isEmpty) {
+        throw Exception('متنی در عکس پیدا نشد. نور را بیشتر و عکس را واضح‌تر بگیرید.');
+      }
+
+      if (_mode == ScanMode.contacts) {
+        final found = _extractOfflineContacts(text);
+        setState(() {
+          _lastResultWasOffline = true;
+          _detectedType = 'contacts';
+          _summaryTitle = 'استخراج آفلاین شماره‌ها';
+          _extractedCtrl.text = text;
+          _draftContacts = found.isNotEmpty
+              ? found
+              : [
+                  ContactItem(
+                    id: DateTime.now().microsecondsSinceEpoch.toString(),
+                    name: '',
+                    phone: '',
+                    note: text,
+                    date: _todayString(),
+                  )
+                ];
+        });
+      } else if (_mode == ScanMode.translate) {
+        setState(() => _loadingLabel = 'در حال ترجمه آفلاین...');
+        final translated = await _runOfflineTranslate(text);
+        setState(() {
+          _lastResultWasOffline = true;
+          _detectedType = 'translation';
+          _summaryTitle = 'ترجمه آفلاین (بدون اینترنت)';
+          _extractedCtrl.text = text;
+          _translatedCtrl.text = translated;
+        });
+      } else if (_mode == ScanMode.notes) {
+        setState(() {
+          _lastResultWasOffline = true;
+          _detectedType = 'notes';
+          _summaryTitle = 'متن استخراج‌شده (آفلاین)';
+          _extractedCtrl.text = text;
+        });
+      } else {
+        final foundContacts = _extractOfflineContacts(text);
+        if (foundContacts.isNotEmpty && text.split('\n').length <= foundContacts.length * 3) {
+          setState(() {
+            _lastResultWasOffline = true;
+            _detectedType = 'contacts';
+            _summaryTitle = 'شماره تلفن (آفلاین)';
+            _extractedCtrl.text = text;
+            _draftContacts = foundContacts;
+          });
+        } else if (!RegExp(r'[\u0600-\u06FF]').hasMatch(text) && _hasEnModel && _hasFaModel) {
+          setState(() => _loadingLabel = 'در حال ترجمه آفلاین صفحه انگلیسی...');
+          final translated = await _runOfflineTranslate(text);
+          setState(() {
+            _lastResultWasOffline = true;
+            _detectedType = 'translation';
+            _summaryTitle = 'ترجمه آفلاین صفحه';
+            _extractedCtrl.text = text;
+            _translatedCtrl.text = translated;
+          });
+        } else {
+          setState(() {
+            _lastResultWasOffline = true;
+            _detectedType = 'notes';
+            _summaryTitle = 'متن استخراج‌شده (آفلاین)';
+            _extractedCtrl.text = text;
+          });
+        }
+      }
+
+      if (mounted) {
+        setState(() => _isLoading = false);
+        await _showOfflineReviewAlert();
+      }
+    } catch (e) {
+      _showSnack('❌ $e');
+    } finally {
+      if (mounted && _isLoading) setState(() => _isLoading = false);
+    }
+  }
+
+  Future<void> _processImageOnline() async {
+    if (_apiKey.isEmpty) {
+      _showSnack('کلید API وارد نشده! می‌توانید از حالت آفلاین استفاده کنید یا در تنظیمات کلید را وارد کنید.');
+      return;
+    }
+
+    setState(() {
+      _isLoading = true;
+      _loadingLabel = 'در حال پردازش با هوش مصنوعی جمنای...';
+    });
 
     String modePrompt;
     switch (_mode) {
@@ -198,7 +445,7 @@ class _HomeScreenState extends State<HomeScreen> {
         modePrompt = '''
 تصویر را بررسی کن و تشخیص بده کدام دسته است:
 1. اگر شامل یک یا چند شماره تلفن دست‌نویس یا کارت ویزیت است -> detected_type = "contacts"
-2. اگر صفحه کتاب، مقاله یا متن انگلیسی است (یا نیاز به ترجمه دارد) -> detected_type = "translation" و آن را به فارسی روان ترجمه کن.
+2. اگر صفحه کتاب، مقاله یا متن انگلیسی است -> detected_type = "translation" و به فارسی روان ترجمه کن.
 3. اگر جزوه یا دست‌خط فارسی است -> detected_type = "notes" و متن را مرتب تایپ کن.
 ''';
         break;
@@ -275,6 +522,7 @@ $modePrompt
       final List rawList = (parsed['contacts'] as List?) ?? [];
 
       setState(() {
+        _lastResultWasOffline = false;
         _detectedType = dtype;
         _summaryTitle = parsed['summary_title']?.toString() ?? 'نتیجه اسکن';
         _extractedCtrl.text = parsed['extracted_text']?.toString() ?? '';
@@ -299,47 +547,56 @@ $modePrompt
         }
       });
     } catch (e) {
-      _showSnack('خطا در پردازش: $e');
+      _showSnack('خطا در حالت آنلاین: $e');
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
   }
 
-  Future<void> _quickTranslateExtracted() async {
-    final text = _extractedCtrl.text.trim();
-    if (text.isEmpty || _apiKey.isEmpty) return;
-    setState(() => _isLoading = true);
+  Future<void> _translateTextSmart(String text) async {
+    if (text.trim().isEmpty) return;
+    final usingOffline = _useOffline || _apiKey.isEmpty;
+    setState(() {
+      _isLoading = true;
+      _loadingLabel = usingOffline ? 'در حال ترجمه آفلاین...' : 'در حال ترجمه...';
+    });
     try {
-      final res = await http.post(
-        Uri.parse(
-            'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent'),
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': _apiKey,
-        },
-        body: jsonEncode({
-          'contents': [
-            {
-              'parts': [
-                {
-                  'text':
-                      'اگر متن زیر انگلیسی است به فارسی روان و اگر فارسی است به انگلیسی ترجمه کن. فقط ترجمه را برگردان:\n\n$text'
-                }
-              ]
+      String translated;
+      if (usingOffline) {
+        translated = await _runOfflineTranslate(text);
+      } else {
+        final res = await http.post(
+          Uri.parse(
+              'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent'),
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': _apiKey,
+          },
+          body: jsonEncode({
+            'contents': [
+              {
+                'parts': [
+                  {
+                    'text':
+                        'اگر متن زیر انگلیسی است به فارسی روان و اگر فارسی است به انگلیسی ترجمه کن. فقط ترجمه را برگردان:\n\n$text'
+                  }
+                ]
+              }
+            ],
+            'generationConfig': {
+              'thinkingConfig': {'thinkingLevel': 'low'}
             }
-          ],
-          'generationConfig': {
-            'thinkingConfig': {'thinkingLevel': 'low'}
-          }
-        }),
-      );
-      final data = jsonDecode(res.body);
-      final translated =
-          data['candidates']?[0]?['content']?['parts']?[0]?['text'] ?? '';
+          }),
+        );
+        final data = jsonDecode(res.body);
+        translated = (data['candidates']?[0]?['content']?['parts']?[0]?['text'] ?? '').toString().trim();
+      }
       setState(() {
+        _lastResultWasOffline = usingOffline;
         _detectedType = 'translation';
-        _summaryTitle = 'ترجمه متن';
-        _translatedCtrl.text = translated.toString().trim();
+        _summaryTitle = usingOffline ? 'ترجمه آفلاین' : 'ترجمه متن';
+        _extractedCtrl.text = text;
+        _translatedCtrl.text = translated;
       });
     } catch (e) {
       _showSnack('خطا در ترجمه: $e');
@@ -591,7 +848,7 @@ $modePrompt
         selectedIndex: _tabIndex,
         onDestinationSelected: (i) => setState(() => _tabIndex = i),
         destinations: const [
-          NavigationDestination(icon: Icon(Icons.camera_alt), label: 'اسکن کاغذ'),
+          NavigationDestination(icon: Icon(Icons.camera_alt), label: 'اسکن و ترجمه'),
           NavigationDestination(icon: Icon(Icons.contacts), label: 'دفترچه و اکسل'),
           NavigationDestination(icon: Icon(Icons.settings), label: 'تنظیمات'),
         ],
@@ -603,14 +860,48 @@ $modePrompt
     return ListView(
       padding: const EdgeInsets.all(14),
       children: [
-        if (_apiKey.isEmpty)
+        Card(
+          color: _useOffline ? Colors.green.shade50 : Colors.blue.shade50,
+          child: SwitchListTile(
+            title: Text(
+              _useOffline ? '📴 حالت آفلاین (بدون اینترنت)' : '☁️ حالت آنلاین (هوش مصنوعی جمنای)',
+              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+            ),
+            subtitle: Text(
+              _useOffline
+                  ? 'خروجی آفلاین نیاز به بازبینی و ویرایش قبل از ذخیره دارد'
+                  : 'بهترین دقت برای دست‌خط فارسی و جزوه کلاسی',
+              style: const TextStyle(fontSize: 12),
+            ),
+            value: _useOffline,
+            onChanged: (v) async {
+              final prefs = await SharedPreferences.getInstance();
+              await prefs.setBool('use_offline_mode', v);
+              setState(() => _useOffline = v);
+            },
+          ),
+        ),
+
+        if (_useOffline && (!_hasEnModel || !_hasFaModel))
           Card(
             color: Colors.amber.shade50,
-            child: const Padding(
-              padding: EdgeInsets.all(12),
-              child: Text('⚠️ ابتدا در تب تنظیمات، کلید رایگان جمنای را وارد کنید.'),
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text('برای ترجمه بدون اینترنت، یک‌بار مدل زبان فارسی و انگلیسی (~۶۰ مگابایت) را دانلود کنید:'),
+                  const SizedBox(height: 8),
+                  FilledButton.icon(
+                    onPressed: _downloadingModels ? null : _downloadOfflineModels,
+                    icon: const Icon(Icons.download),
+                    label: Text(_downloadingModels ? 'در حال دانلود...' : 'دانلود پکیج ترجمه آفلاین'),
+                  ),
+                ],
+              ),
             ),
           ),
+
         Card(
           child: Padding(
             padding: const EdgeInsets.all(14),
@@ -629,6 +920,30 @@ $modePrompt
                     _modeChip(ScanMode.translate, '🌐 ترجمه کتاب'),
                   ],
                 ),
+                if (_useOffline && _mode != ScanMode.contacts) ...[
+                  const SizedBox(height: 12),
+                  const Text('زبان متنِ داخل عکس (حالت آفلاین):', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: ChoiceChip(
+                          label: const Text('انگلیسی (سریع)'),
+                          selected: !_offlinePageIsPersian,
+                          onSelected: (_) => setState(() => _offlinePageIsPersian = false),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: ChoiceChip(
+                          label: const Text('فارسی چاپی'),
+                          selected: _offlinePageIsPersian,
+                          onSelected: (_) => setState(() => _offlinePageIsPersian = true),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
                 const SizedBox(height: 16),
                 const Text('۲. عکس بگیرید یا انتخاب کنید:', style: TextStyle(fontWeight: FontWeight.bold)),
                 const SizedBox(height: 10),
@@ -661,19 +976,53 @@ $modePrompt
                   FilledButton.icon(
                     onPressed: _isLoading ? null : _processImage,
                     icon: const Icon(Icons.auto_awesome),
-                    label: Text(_isLoading ? 'در حال پردازش...' : 'پردازش هوشمند عکس'),
+                    label: Text(_isLoading ? _loadingLabel : 'پردازش عکس'),
                   ),
                 ],
                 if (_isLoading)
-                  const Padding(
-                    padding: EdgeInsets.all(16),
-                    child: Center(child: CircularProgressIndicator()),
+                  Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      children: [
+                        const CircularProgressIndicator(),
+                        const SizedBox(height: 8),
+                        Text(_loadingLabel, style: const TextStyle(fontSize: 12)),
+                      ],
+                    ),
                   ),
               ],
             ),
           ),
         ),
+
         if (_detectedType != null) _buildResultCard(),
+
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text('🌐 ترجمه فوری متن (انگلیسی ↔ فارسی)', style: TextStyle(fontWeight: FontWeight.bold)),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _quickTextCtrl,
+                  maxLines: 3,
+                  decoration: const InputDecoration(
+                    hintText: 'متن انگلیسی یا فارسی را اینجا بنویس یا Paste کن...',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: _isLoading ? null : () => _translateTextSmart(_quickTextCtrl.text),
+                  icon: const Icon(Icons.translate),
+                  label: Text(_useOffline ? 'ترجمه آفلاین (بدون اینترنت)' : 'ترجمه هوشمند'),
+                ),
+              ],
+            ),
+          ),
+        ),
       ],
     );
   }
@@ -694,37 +1043,99 @@ $modePrompt
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (_lastResultWasOffline)
+              Container(
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Colors.orange.shade50,
+                  border: Border.all(color: Colors.orange.shade400),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Row(
+                  children: [
+                    Icon(Icons.warning_amber_rounded, color: Colors.orange),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'حالت آفلاین: لطفاً قبل از تبدیل به اکسل یا Word، متن و شماره‌ها را بررسی و ویرایش کنید.',
+                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.deepOrange),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             Text(_summaryTitle, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
             const Divider(),
             if (_detectedType == 'contacts') ...[
-              ..._draftContacts.map((c) => Container(
-                    margin: const EdgeInsets.only(bottom: 10),
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: Colors.grey.shade100,
-                      borderRadius: BorderRadius.circular(10),
+              if (_extractedCtrl.text.trim().isNotEmpty)
+                ExpansionTile(
+                  title: const Text('مشاهده متن خام خوانده‌شده از عکس', style: TextStyle(fontSize: 13)),
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: SelectableText(_extractedCtrl.text),
                     ),
-                    child: Column(
-                      children: [
-                        TextFormField(
-                          initialValue: c.name,
-                          decoration: const InputDecoration(labelText: 'نام'),
-                          onChanged: (v) => c.name = v,
-                        ),
-                        TextFormField(
-                          initialValue: c.phone,
-                          keyboardType: TextInputType.phone,
-                          decoration: const InputDecoration(labelText: 'شماره تلفن'),
-                          onChanged: (v) => c.phone = v,
-                        ),
-                        TextFormField(
-                          initialValue: c.note,
-                          decoration: const InputDecoration(labelText: 'توضیحات'),
-                          onChanged: (v) => c.note = v,
-                        ),
-                      ],
-                    ),
-                  )),
+                  ],
+                ),
+              ..._draftContacts.asMap().entries.map((entry) {
+                final idx = entry.key;
+                final c = entry.value;
+                return Container(
+                  key: ValueKey(c.id),
+                  margin: const EdgeInsets.only(bottom: 10),
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: Colors.grey.shade100,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Column(
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text('مخاطب ${idx + 1}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                          IconButton(
+                            icon: const Icon(Icons.delete_outline, color: Colors.red, size: 20),
+                            onPressed: () => setState(() => _draftContacts.removeAt(idx)),
+                          ),
+                        ],
+                      ),
+                      TextFormField(
+                        initialValue: c.name,
+                        decoration: const InputDecoration(labelText: 'نام'),
+                        onChanged: (v) => c.name = v,
+                      ),
+                      TextFormField(
+                        initialValue: c.phone,
+                        keyboardType: TextInputType.phone,
+                        decoration: const InputDecoration(labelText: 'شماره تلفن'),
+                        onChanged: (v) => c.phone = v,
+                      ),
+                      TextFormField(
+                        initialValue: c.note,
+                        decoration: const InputDecoration(labelText: 'توضیحات'),
+                        onChanged: (v) => c.note = v,
+                      ),
+                    ],
+                  ),
+                );
+              }),
+              TextButton.icon(
+                onPressed: () {
+                  setState(() {
+                    _draftContacts.add(ContactItem(
+                      id: DateTime.now().microsecondsSinceEpoch.toString(),
+                      name: '',
+                      phone: '',
+                      note: '',
+                      date: _todayString(),
+                    ));
+                  });
+                },
+                icon: const Icon(Icons.add),
+                label: const Text('افزودن ردیف شماره'),
+              ),
               Row(
                 children: [
                   Expanded(
@@ -747,11 +1158,11 @@ $modePrompt
                 ],
               ),
             ] else if (_detectedType == 'translation') ...[
-              const Text('متن اصلی:', style: TextStyle(fontWeight: FontWeight.bold)),
+              const Text('متن اصلی (قابل ویرایش):', style: TextStyle(fontWeight: FontWeight.bold)),
               const SizedBox(height: 6),
               TextField(controller: _extractedCtrl, maxLines: 4, decoration: const InputDecoration(border: OutlineInputBorder())),
               const SizedBox(height: 12),
-              const Text('ترجمه روان:', style: TextStyle(fontWeight: FontWeight.bold)),
+              const Text('ترجمه (قابل ویرایش):', style: TextStyle(fontWeight: FontWeight.bold)),
               const SizedBox(height: 6),
               TextField(controller: _translatedCtrl, maxLines: 6, decoration: const InputDecoration(border: OutlineInputBorder())),
               const SizedBox(height: 10),
@@ -799,7 +1210,7 @@ $modePrompt
                     label: const Text('اشتراک Word'),
                   ),
                   OutlinedButton.icon(
-                    onPressed: _quickTranslateExtracted,
+                    onPressed: () => _translateTextSmart(_extractedCtrl.text),
                     icon: const Icon(Icons.translate),
                     label: const Text('ترجمه این متن'),
                   ),
@@ -933,10 +1344,36 @@ $modePrompt
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Text('🔑 کلید هوش مصنوعی (Gemini API)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+                const Text('📴 پکیج ترجمه آفلاین (بدون اینترنت)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+                const SizedBox(height: 8),
+                Text(
+                  (_hasEnModel && _hasFaModel)
+                      ? '✅ مدل‌های فارسی و انگلیسی دانلود شده‌اند و ترجمه بدون اینترنت آماده است.'
+                      : '⬇️ یک بار با اینترنت این دو مدل (~۶۰ مگابایت) را دانلود کنید تا همیشه بدون اینترنت ترجمه کنید.',
+                ),
+                const SizedBox(height: 10),
+                FilledButton.icon(
+                  onPressed: _downloadingModels ? null : _downloadOfflineModels,
+                  icon: const Icon(Icons.download),
+                  label: Text(_downloadingModels
+                      ? 'در حال دانلود مدل‌های فارسی و انگلیسی...'
+                      : (_hasEnModel && _hasFaModel ? 'بررسی / بروزرسانی مدل‌های آفلاین' : 'دانلود مدل ترجمه فارسی و انگلیسی')),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text('🔑 کلید هوش مصنوعی آنلاین (Gemini API)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
                 const SizedBox(height: 8),
                 const Text(
-                  '۱. وارد سایت aistudio.google.com شوید.\n۲. روی Get API Key و Create API key بزنید.\n۳. کلید رایگان را اینجا ذخیره کنید:',
+                  'برای خواندن دست‌خط فارسی جزوه‌ها در حالت آنلاین:\n۱. وارد aistudio.google.com شوید.\n۲. روی Get API Key و Create API key بزنید.\n۳. کلید را اینجا ذخیره کنید:',
                   style: TextStyle(height: 1.6),
                 ),
                 const SizedBox(height: 12),
