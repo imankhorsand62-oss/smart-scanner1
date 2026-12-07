@@ -1,7 +1,7 @@
 name: smart_scanner
-description: Smart Scanner for contacts, notes and translation.
+description: Smart Scanner (Online + Offline) for contacts, notes and translation.
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.0.0+2
 
 environment:
   sdk: '>=3.10.0 <4.0.0'
@@ -19,6 +19,9 @@ dependencies:
   share_plus: ^13.1.0
   cross_file: ^0.3.4
   url_launcher: ^6.3.1
+  google_mlkit_text_recognition: ^1.0.3
+  google_mlkit_translation: ^1.0.3
+  tesseract_ocr: ^0.6.0
 
 dev_dependencies:
   flutter_test:
@@ -26,3 +29,6 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/tessdata_config.json
+    - assets/tessdata/
