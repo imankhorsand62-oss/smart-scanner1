@@ -24,12 +24,19 @@ jobs:
           channel: 'stable'
           cache: true
 
+      - name: Download Offline OCR Models
+        run: |
+          mkdir -p assets/tessdata
+          curl -L -f -o assets/tessdata/fas.traineddata https://github.com/tesseract-ocr/tessdata_best/raw/main/fas.traineddata
+          curl -L -f -o assets/tessdata/eng.traineddata https://github.com/tesseract-ocr/tessdata_best/raw/main/eng.traineddata
+          printf '{"files":["eng.traineddata","fas.traineddata"]}\n' > assets/tessdata_config.json
+
       - name: Generate Android project files
         run: |
           flutter create --platforms=android --org com.smartscanner --project-name smart_scanner /tmp/scaffold
           cp -r /tmp/scaffold/android ./android
 
-      - name: Configure AndroidManifest
+      - name: Configure AndroidManifest & Gradle
         run: |
           python3 - << 'EOF'
           p = 'android/app/src/main/AndroidManifest.xml'
@@ -44,6 +51,13 @@ jobs:
               s = s.replace('</manifest>', queries + '</manifest>', 1)
           with open(p, 'w', encoding='utf-8') as f:
               f.write(s)
+
+          g = 'android/app/build.gradle.kts'
+          with open(g, 'r', encoding='utf-8') as f:
+              gs = f.read()
+          gs = gs.replace('compileSdk = flutter.compileSdkVersion', 'compileSdk = 36')
+          with open(g, 'w', encoding='utf-8') as f:
+              f.write(gs)
           EOF
 
       - name: Get dependencies
