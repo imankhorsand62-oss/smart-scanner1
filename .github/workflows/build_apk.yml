@@ -52,10 +52,19 @@ jobs:
           with open(p, 'w', encoding='utf-8') as f:
               f.write(s)
 
+          with open('android/app/proguard-rules.pro', 'w', encoding='utf-8') as f:
+              f.write('-keep class com.google.mlkit.** { *; }\n-dontwarn com.google.mlkit.**\n-dontwarn com.googlecode.tesseract.**\n-keep class com.googlecode.tesseract.** { *; }\n')
+
           g = 'android/app/build.gradle.kts'
           with open(g, 'r', encoding='utf-8') as f:
               gs = f.read()
           gs = gs.replace('compileSdk = flutter.compileSdkVersion', 'compileSdk = 36')
+          if 'proguard-rules.pro' not in gs:
+              gs = gs.replace(
+                  'signingConfig = signingConfigs.getByName("debug")',
+                  'signingConfig = signingConfigs.getByName("debug")\n            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")',
+                  1
+              )
           with open(g, 'w', encoding='utf-8') as f:
               f.write(gs)
           EOF
